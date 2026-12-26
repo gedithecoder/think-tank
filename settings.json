@@ -1,8 +1,8 @@
 {
-  "ENGINE": "local",
+  "ENGINE": "groq",
   "OLLAMA_MODEL": "qwen3:4b-instruct-2507-q4_K_M",
   "OLLAMA_NUM_CTX": 8192,
   "OLLAMA_BASE_URL": "http://127.0.0.1:11434",
-  "GROQ_MODEL": "llama-3.3-70b-versatile",
+  "GROQ_MODEL": "openai/gpt-oss-120b",
   "OPENROUTER_MODEL": "qwen/qwen3-4b:free"
 }
