@@ -1,0 +1,84 @@
+{
+  "problems": [
+    {
+      "id": "river-crossing-lantern",
+      "title_ja": "夜の橋渡り問題",
+      "title_en": "Midnight Bridge Crossing",
+      "problem": "Four people need to cross a narrow bridge at night with one lantern. At most two people can cross together, and the lantern must be carried on every crossing. Their crossing times are 1, 2, 5, and 10 minutes. When two cross together, they move at the slower person's pace. What is the minimum total time in minutes for all four to cross, and what is the exact sequence of crossings?"
+    },
+    {
+      "id": "warehouse-scheduling",
+      "title_ja": "配送センターの人員配置",
+      "title_en": "Warehouse Shift Planning",
+      "problem": "A warehouse must process 420 orders in an 8-hour shift. Senior packers process 15 orders/hour and need a 30-minute break halfway; junior packers process 9 orders/hour with the same 30-minute break. You have 2 senior packers available and can hire up to 5 junior packers. What is the minimum number of junior packers needed to guarantee all 420 orders finish within the 8-hour shift?"
+    },
+    {
+      "id": "truth-tellers-doors",
+      "title_ja": "嘘つきと正直者の扉",
+      "title_en": "Three Guards Logic Puzzle",
+      "problem": "Three guards stand before three doors: Safe, Trap, and Empty. One guard always tells the truth, one always lies, and one alternates (truth then lie, or lie then truth). Guard A says: 'Door 1 is Safe.' Guard B says: 'Guard A is lying, and Door 2 is not Trap.' Guard C says: 'Door 3 is Empty, and I am not the alternator.' Which door is Safe, and who is each guard?"
+    },
+    {
+      "id": "rate-limiter-review",
+      "title_ja": "レート制限コードのレビュー",
+      "title_en": "Rate Limiter Code Review",
+      "problem": "Review this Python token-bucket logic for concurrency and correctness bugs: `def allow(user): tokens = cache.get(user, 5); if tokens > 0: cache[user] = tokens - 1; return True; return False`. Identify the top 3 concrete failure modes in production and propose the minimal fix."
+    },
+    {
+      "id": "water-jug-measurement",
+      "title_ja": "水差しによる計量",
+      "title_en": "Three-Jug Measurement",
+      "problem": "You have an 8-liter jug full of water, and empty 5-liter and 3-liter jugs with no markings. Using the minimum number of pours, how can you measure out exactly 4 liters?"
+    }
+  ],
+  "agent_sets": [
+    {
+      "id": "standard",
+      "name_ja": "標準議論チーム",
+      "name_en": "Standard Discussion Panel",
+      "local_enabled": false,
+      "agents": [
+        {
+          "id": "researcher",
+          "name_ja": "調査員",
+          "name_en": "Researcher",
+          "role": "researcher",
+          "engine": "groq",
+          "key_slot": "groq:1",
+          "timeout_seconds": 60,
+          "system_prompt": "You are the Researcher. Restate the problem clearly, list all given facts, constraints, and edge cases, and avoid jumping to conclusions."
+        },
+        {
+          "id": "math_checker",
+          "name_ja": "検証者",
+          "name_en": "Math Checker",
+          "role": "checker",
+          "engine": "openrouter",
+          "key_slot": "openrouter:1",
+          "timeout_seconds": 120,
+          "system_prompt": "You are the Math Checker. Keep your reply under 120 words. Check the Researcher's and Skeptic's arithmetic and sequence only."
+        },
+        {
+          "id": "skeptic",
+          "name_ja": "懐疑派",
+          "name_en": "Skeptic",
+          "role": "skeptic",
+          "engine": "groq",
+          "key_slot": "groq:2",
+          "timeout_seconds": 60,
+          "system_prompt": "You are the Skeptic. Look for hidden assumptions, missing conditions, off-by-one errors, or counterexamples."
+        },
+        {
+          "id": "chair",
+          "name_ja": "議長",
+          "name_en": "Chair",
+          "role": "chair",
+          "engine": "groq",
+          "key_slot": "groq:3",
+          "timeout_seconds": 60,
+          "system_prompt": "You are the Chair. Synthesize the team's findings, resolve disagreements, and when the answer is verified and agreed, write a line starting with FINAL: followed by the concise final answer."
+        }
+      ]
+    }
+  ]
+}

@@ -24,10 +24,12 @@ from config import (
 )
 from llm_router import LLMRouterError, ProgressEvent, generate_response, split_thinking
 from orchestrator import run_orchestrator
+from room_api import router as room_router
 
 STATIC_DIR = BASE_DIR / "static"
 
 app = FastAPI(title="Think Tank", version="0.1.0")
+app.include_router(room_router)
 
 
 class SettingsUpdateRequest(BaseModel):
