@@ -5,3 +5,5 @@ __pycache__/
 run.log
 .vscode/
 bench_results_*.json
+room-ui/node_modules/
+static/room/
