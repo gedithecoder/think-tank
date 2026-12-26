@@ -689,6 +689,197 @@ def test_bridge_problem_config_runs_bridge_check(monkeypatch) -> None:
     assert any('"sequence"' in str(e.get("message")) for e in transcript)
 
 
+def test_bridge_standalone_crossing_step_runs_bridge_check(monkeypatch) -> None:
+    step = {"crossers": [1, 2], "direction": "forward"}
+    responses = iter([
+        json.dumps(step),
+        "FINAL: 17",
+    ])
+    bridge_check_calls: list[tuple[list[int], list[dict[str, object]]]] = []
+
+    monkeypatch.setattr(
+        "room.bridge_solve",
+        lambda times: {"min_time": 17, "sequence": [step]},
+    )
+
+    def fake_bridge_check(
+        times: list[int],
+        proposed_sequence: list[dict[str, object]],
+    ) -> dict[str, object]:
+        bridge_check_calls.append((times, proposed_sequence))
+        return {"valid": True, "total": 17, "error": None}
+
+    monkeypatch.setattr("room.bridge_check", fake_bridge_check)
+
+    transcript, reason, answer = asyncio.run(
+        run_room(
+            "Question",
+            _agents("checker", "chair"),
+            call_model=lambda prompt, agent: next(responses),
+            clock=lambda: 0.0,
+            problem_config={"solver": "bridge", "times": [1, 2, 5, 10]},
+        )
+    )
+
+    assert reason == "chair"
+    assert answer == "17"
+    assert bridge_check_calls == [([1, 2, 5, 10], [step])]
+    assert any('"optimal": true' in str(e.get("message")) for e in transcript)
+
+
+def test_solver_flow_bridge_valid_sequence_is_verified(monkeypatch) -> None:
+    sequence = [{"crossers": [1, 2], "direction": "forward"}]
+    responses = iter([json.dumps(sequence), "FINAL: 17"])
+    prompts: list[str] = []
+    ground_truth_seen = False
+    bridge_check_calls: list[tuple[list[int], list[dict[str, object]]]] = []
+
+    monkeypatch.setattr(
+        "room.bridge_solve",
+        lambda times: {"min_time": 17, "sequence": sequence},
+    )
+
+    def fake_bridge_check(
+        times: list[int],
+        proposed_sequence: list[dict[str, object]],
+    ) -> dict[str, object]:
+        bridge_check_calls.append((times, proposed_sequence))
+        return {"valid": True, "total": 17, "error": None}
+
+    monkeypatch.setattr("room.bridge_check", fake_bridge_check)
+
+    async def call_model(prompt: str, agent: dict[str, object]) -> str:
+        nonlocal ground_truth_seen
+        prompts.append(prompt)
+        if agent["role"] == "solver":
+            assert ground_truth_seen
+        return next(responses)
+
+    async def on_event(event: dict[str, object]) -> None:
+        nonlocal ground_truth_seen
+        if event.get("solver_ground_truth"):
+            ground_truth_seen = True
+
+    agents = _agents("solver", "chair")
+    agents[0]["system_prompt"] = "SOLVER_SYSTEM"
+    agents[1]["system_prompt"] = "CHAIR_ONLY_MARKER"
+
+    transcript, reason, answer = asyncio.run(
+        run_room(
+            "Question",
+            agents,
+            call_model=call_model,
+            clock=lambda: 0.0,
+            on_event=on_event,
+            problem_config={"solver": "bridge", "times": [1, 2, 5, 10]},
+        )
+    )
+
+    assert reason == "chair"
+    assert answer == "17"
+    assert bridge_check_calls == [([1, 2, 5, 10], sequence)]
+    assert "CHAIR_ONLY_MARKER" not in prompts[0]
+    assert any(e.get("solver_ground_truth") for e in transcript)
+
+
+def test_solver_flow_bridge_retry_validates_after_total_18(monkeypatch) -> None:
+    first_sequence = [{"crossers": [1, 2], "direction": "forward", "running_total": 18}]
+    valid_sequence = [{"crossers": [1, 2], "direction": "forward", "running_total": 17}]
+    responses = iter([json.dumps(first_sequence), json.dumps(valid_sequence), "FINAL: 17"])
+    bridge_check_totals: list[int] = []
+
+    monkeypatch.setattr(
+        "room.bridge_solve",
+        lambda times: {"min_time": 17, "sequence": valid_sequence},
+    )
+
+    def fake_bridge_check(
+        times: list[int],
+        proposed_sequence: list[dict[str, object]],
+    ) -> dict[str, object]:
+        total = int(proposed_sequence[0]["running_total"])
+        bridge_check_totals.append(total)
+        return {"valid": True, "total": total, "error": None}
+
+    monkeypatch.setattr("room.bridge_check", fake_bridge_check)
+
+    _, reason, answer = asyncio.run(
+        run_room(
+            "Question",
+            _agents("solver", "chair"),
+            call_model=lambda prompt, agent: next(responses),
+            clock=lambda: 0.0,
+            problem_config={"solver": "bridge", "times": [1, 2, 5, 10]},
+        )
+    )
+
+    assert reason == "chair"
+    assert answer == "17"
+    assert bridge_check_totals == [18, 17]
+
+
+def test_solver_flow_bridge_two_invalid_attempts_stop_unverified(monkeypatch) -> None:
+    sequence = [{"crossers": [1, 2], "direction": "forward", "running_total": 18}]
+    responses = iter([json.dumps(sequence), json.dumps(sequence)])
+    model_calls = 0
+
+    monkeypatch.setattr(
+        "room.bridge_solve",
+        lambda times: {"min_time": 17, "sequence": sequence},
+    )
+    monkeypatch.setattr(
+        "room.bridge_check",
+        lambda times, proposed_sequence: {"valid": True, "total": 18, "error": None},
+    )
+
+    async def call_model(prompt: str, agent: dict[str, object]) -> str:
+        nonlocal model_calls
+        model_calls += 1
+        return next(responses)
+
+    _, reason, answer = asyncio.run(
+        run_room(
+            "Question",
+            _agents("solver", "chair"),
+            call_model=call_model,
+            clock=lambda: 0.0,
+            problem_config={"solver": "bridge", "times": [1, 2, 5, 10]},
+        )
+    )
+
+    assert reason == "unverified"
+    assert answer is None
+    assert model_calls == 2
+
+
+def test_solver_flow_chair_mismatch_is_replaced(monkeypatch) -> None:
+    sequence = [{"crossers": [1, 2], "direction": "forward"}]
+    responses = iter([json.dumps(sequence), "FINAL: 999"])
+
+    monkeypatch.setattr(
+        "room.bridge_solve",
+        lambda times: {"min_time": 17, "sequence": sequence},
+    )
+    monkeypatch.setattr(
+        "room.bridge_check",
+        lambda times, proposed_sequence: {"valid": True, "total": 17, "error": None},
+    )
+
+    transcript, reason, answer = asyncio.run(
+        run_room(
+            "Question",
+            _agents("solver", "chair"),
+            call_model=lambda prompt, agent: next(responses),
+            clock=lambda: 0.0,
+            problem_config={"solver": "bridge", "times": [1, 2, 5, 10]},
+        )
+    )
+
+    assert reason == "chair"
+    assert answer == "17"
+    assert any(e.get("solver_note") for e in transcript)
+
+
 def test_bridge_nonoptimal_total_is_rejected(monkeypatch) -> None:
     sequence = [{"crossers": [1, 2], "direction": "forward"}]
     responses = iter([

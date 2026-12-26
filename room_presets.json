@@ -157,6 +157,41 @@
           "system_prompt": "Write FINAL: only after the Math Checker's result is in the transcript."
         }
       ]
+    },
+    {
+      "id": "solver_flow",
+      "name_ja": "ソルバー検証チーム",
+      "name_en": "Solver Verification Panel",
+      "local_enabled": true,
+      "agents": [
+        {
+          "id": "solver",
+          "name_ja": "ソルバー",
+          "name_en": "Solver",
+          "role": "solver",
+          "engine": "local",
+          "key_slot": "",
+          "ollama_model": "qwen3:1.7b",
+          "think": false,
+          "max_tokens": 250,
+          "temperature": 0.2,
+          "timeout_seconds": 90,
+          "system_prompt": "Propose the exact solver solution as JSON only."
+        },
+        {
+          "id": "chair",
+          "name_ja": "議長",
+          "name_en": "Chair",
+          "role": "chair",
+          "engine": "local",
+          "key_slot": "",
+          "ollama_model": "qwen3:1.7b",
+          "max_tokens": 250,
+          "temperature": 0.2,
+          "timeout_seconds": 90,
+          "system_prompt": "relay the verified result only; do not change the numbers."
+        }
+      ]
     }
   ]
 }

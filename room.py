@@ -197,9 +197,17 @@ def _extract_verify_call(
 
     Returns (args_dict, error_message). Returns (None, None) if no VERIFY: line exists.
     """
+    bridge_steps: list[dict[str, object]] = []
     for line in message.splitlines():
         stripped = line.strip()
         if not stripped.startswith("VERIFY:"):
+            if solver == "bridge":
+                try:
+                    step = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(step, dict) and set(step) == {"crossers", "direction"}:
+                    bridge_steps.append(step)
             continue
         spec = stripped[len("VERIFY:"):].strip()
         if not spec or not spec.startswith("{"):
@@ -229,6 +237,8 @@ def _extract_verify_call(
         ):
             return None, VERIFY_FORMAT_MSG
         return data, None
+    if bridge_steps:
+        return {"sequence": bridge_steps}, None
     return None, None
 
 
@@ -363,6 +373,346 @@ def _agent_meta(index: int, agent: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _solver_ground_truth(problem_config: dict[str, object]) -> dict[str, object]:
+    solver = str(problem_config.get("solver") or "").strip().lower()
+    if solver == "bridge":
+        times = problem_config.get("times")
+        if not isinstance(times, list):
+            raise ValueError("bridge problem_config must contain a times list.")
+        result = bridge_solve(times)
+        return {
+            "solver": "bridge",
+            "min_time": result["min_time"],
+            "sequence": result["sequence"],
+        }
+    if solver == "jugs":
+        start = problem_config.get("start")
+        capacities = problem_config.get("capacities")
+        target = problem_config.get("target")
+        if not isinstance(start, list) or not isinstance(capacities, list):
+            raise ValueError("jugs problem_config must contain start and capacities lists.")
+        if isinstance(target, bool) or not isinstance(target, int):
+            raise ValueError("jugs problem_config must contain an integer target.")
+        result = solve_state_space(
+            start=tuple(start),  # type: ignore[arg-type]
+            capacities=tuple(capacities),  # type: ignore[arg-type]
+            target=target,
+        )
+        return {
+            "solver": "jugs",
+            "min_pours": result["min_pours"],
+            "sequence": result["path"],
+        }
+    raise ValueError(f"Unsupported problem solver '{solver}'.")
+
+
+def _build_solver_prompt(
+    question: str,
+    agent: dict[str, object],
+    ground_truth: dict[str, object],
+) -> str:
+    solver = str(ground_truth["solver"])
+    if solver == "bridge":
+        format_help = (
+            'Output JSON only as a list of steps: '
+            '[{"crossers":[1,2],"direction":"forward","running_total":3}, ...].'
+        )
+    else:
+        format_help = (
+            'Output JSON only as a list of pours: '
+            '[{"from":0,"to":1,"amount":5,"running_total":1}, ...].'
+        )
+    return (
+        f"{agent.get('system_prompt', '')}\n\n"
+        f"Problem:\n{question}\n\n"
+        f"Solver ground truth:\n{json.dumps(ground_truth)}\n\n"
+        f"{format_help} Include a running_total on every step."
+    )
+
+
+def _parse_solver_solution(raw: str, solver: str) -> tuple[list[dict[str, object]] | None, str | None]:
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return None, f"Invalid JSON: {exc.msg}"
+    if not isinstance(data, list):
+        return None, "Solver output must be a JSON list."
+    if not data:
+        return None, "Solver output list must not be empty."
+    for index, step in enumerate(data, start=1):
+        if not isinstance(step, dict):
+            return None, f"Step {index} must be an object."
+        if solver == "bridge":
+            if set(step) - {"crossers", "direction", "running_total"}:
+                return None, f"Step {index} has unexpected fields."
+            if "crossers" not in step or "direction" not in step:
+                return None, f"Step {index} must contain crossers and direction."
+        elif set(step) - {"from", "to", "amount", "running_total"}:
+            return None, f"Step {index} has unexpected fields."
+        elif not {"from", "to", "amount", "running_total"} <= set(step):
+            return None, f"Step {index} must contain from, to, amount, and running_total."
+    return data, None
+
+
+def _verify_jug_solution(
+    problem_config: dict[str, object],
+    steps: list[dict[str, object]],
+    ground_truth: dict[str, object],
+) -> tuple[dict[str, object], str | None]:
+    start = problem_config.get("start")
+    capacities = problem_config.get("capacities")
+    target = problem_config.get("target")
+    if not isinstance(start, list) or not isinstance(capacities, list):
+        return {"valid": False, "error": "Invalid jug configuration."}, "Invalid jug configuration."
+    if isinstance(target, bool) or not isinstance(target, int):
+        return {"valid": False, "error": "Invalid jug target."}, "Invalid jug target."
+
+    state = list(start)
+    for index, step in enumerate(steps, start=1):
+        source = step["from"]
+        destination = step["to"]
+        amount = step["amount"]
+        running_total = step["running_total"]
+        if (
+            isinstance(source, bool)
+            or not isinstance(source, int)
+            or isinstance(destination, bool)
+            or not isinstance(destination, int)
+            or isinstance(amount, bool)
+            or not isinstance(amount, int)
+            or isinstance(running_total, bool)
+            or not isinstance(running_total, int)
+        ):
+            return {"valid": False, "error": f"Step {index} has invalid values."}, (
+                f"Step {index} has invalid values."
+            )
+        if running_total != index:
+            return {"valid": False, "error": f"Step {index} running_total is not {index}."}, (
+                f"Step {index} running_total is not {index}."
+            )
+        if (
+            source < 0
+            or destination < 0
+            or source >= len(state)
+            or destination >= len(state)
+            or source == destination
+        ):
+            return {"valid": False, "error": f"Step {index} has invalid jug indexes."}, (
+                f"Step {index} has invalid jug indexes."
+            )
+        expected = min(state[source], capacities[destination] - state[destination])
+        if amount != expected or amount <= 0:
+            return {"valid": False, "error": f"Step {index} has an invalid pour."}, (
+                f"Step {index} has an invalid pour."
+            )
+        state[source] -= amount
+        state[destination] += amount
+
+    min_pours = ground_truth.get("min_pours")
+    valid = target in state and len(steps) == min_pours
+    result = {
+        "valid": valid,
+        "min_pours": len(steps),
+        "target_state": state,
+        "sequence": steps,
+        "error": None if valid else "The proposed sequence does not match the solver result.",
+    }
+    return result, None if valid else str(result["error"])
+
+
+async def _run_solver_flow(
+    *,
+    question: str,
+    agents: list[dict[str, object]],
+    problem_config: dict[str, object],
+    time_budget_seconds: float,
+    clock: Clock,
+    start: float,
+    on_event: EventCallback | None,
+    invoke_with_timeout: Callable[[str, dict[str, object], float], Awaitable[str]],
+) -> tuple[list[dict[str, object]], str, str | None]:
+    transcript: list[dict[str, object]] = []
+    solver_agent = next((a for a in agents if str(a.get("role", "")) == "solver"), None)
+    chair_agent = next((a for a in agents if str(a.get("role", "")) == "chair"), None)
+    if solver_agent is None or chair_agent is None:
+        return transcript, "unverified", None
+
+    ground_truth = _solver_ground_truth(problem_config)
+    ground_truth_text = json.dumps(ground_truth)
+    ground_truth_entry = {
+        "turn": 0,
+        "name": "Solver Ground Truth",
+        "agent": "Solver Ground Truth",
+        "role": "system",
+        "message": ground_truth_text,
+        "solver_ground_truth": True,
+    }
+    transcript.append(ground_truth_entry)
+    await _emit_event(
+        on_event,
+        {
+            "type": "turn_message",
+            "turn": 0,
+            "agent_index": -1,
+            "name": "Solver Ground Truth",
+            "name_ja": "Solver Ground Truth",
+            "name_en": "Solver Ground Truth",
+            "role": "system",
+            "engine": "local",
+            "key_slot": "",
+            "message": ground_truth_text,
+            "solver_ground_truth": True,
+        },
+    )
+
+    solver = str(ground_truth["solver"])
+    base_prompt = _build_solver_prompt(question, solver_agent, ground_truth)
+    prompt = base_prompt
+    verification_result: dict[str, object] | None = None
+    verification_error: str | None = None
+    for attempt in range(2):
+        remaining = time_budget_seconds - (clock() - start)
+        if remaining < 10.0:
+            await _emit_event(
+                on_event,
+                {"type": "room_stopped", "reason": "time", "answer": None},
+            )
+            return transcript, "time", None
+        try:
+            raw = await invoke_with_timeout(prompt, solver_agent, remaining)
+            steps, parse_error = _parse_solver_solution(raw, solver)
+            if parse_error is not None:
+                verification_error = parse_error
+                verification_result = {"valid": False, "error": parse_error}
+            elif solver == "bridge":
+                times = problem_config.get("times")
+                assert isinstance(times, list)
+                assert steps is not None
+                checked = bridge_check(times, steps)
+                valid = checked.get("valid") is True
+                total = checked.get("total")
+                min_time = ground_truth["min_time"]
+                verification_result = {
+                    **checked,
+                    "min_time": min_time,
+                    "sequence": steps,
+                    "optimal": valid and total == min_time,
+                }
+                verification_error = None if valid and total == min_time else (
+                    str(checked.get("error"))
+                    or f"total {total} does not equal solver min_time {min_time}"
+                )
+            else:
+                assert steps is not None
+                verification_result, verification_error = _verify_jug_solution(
+                    problem_config,
+                    steps,
+                    ground_truth,
+                )
+        except Exception as exc:
+            verification_error = str(exc)
+            verification_result = {"valid": False, "error": verification_error}
+
+        verify_text = json.dumps(verification_result)
+        verify_entry = {
+            "turn": attempt + 1,
+            "name": "Verifier",
+            "agent": "Verifier",
+            "role": "system",
+            "message": verify_text,
+            "verify": True,
+        }
+        transcript.append(verify_entry)
+        await _emit_event(
+            on_event,
+            {
+                "type": "turn_message",
+                "turn": attempt + 1,
+                "agent_index": -1,
+                "name": "Verifier",
+                "name_ja": "Verifier",
+                "name_en": "Verifier",
+                "role": "system",
+                "engine": "local",
+                "key_slot": "",
+                "message": verify_text,
+                "verify": True,
+            },
+        )
+        if verification_error is None:
+            break
+        if attempt == 0:
+            prompt = f"{base_prompt}\n\nPrevious attempt failed: {verification_error}"
+
+    if verification_error is not None:
+        await _emit_event(
+            on_event,
+            {"type": "room_stopped", "reason": "unverified", "answer": None},
+        )
+        return transcript, "unverified", None
+
+    assert verification_result is not None
+    verified_answer = str(
+        ground_truth["min_time"] if solver == "bridge" else ground_truth["min_pours"]
+    )
+    chair_prompt = (
+        f"{chair_agent.get('system_prompt', '')}\n\n"
+        f"Verified solver result: {verified_answer}\n"
+        f"Verified sequence: {json.dumps(verification_result.get('sequence'))}\n\n"
+        f"Relay the verified result only. Output FINAL: followed by the exact result."
+    )
+    remaining = time_budget_seconds - (clock() - start)
+    if remaining < 10.0:
+        await _emit_event(
+            on_event,
+            {"type": "room_stopped", "reason": "time", "answer": None},
+        )
+        return transcript, "time", None
+    try:
+        chair_raw = await invoke_with_timeout(chair_prompt, chair_agent, remaining)
+    except Exception:
+        await _emit_event(
+            on_event,
+            {"type": "room_stopped", "reason": "unverified", "answer": None},
+        )
+        return transcript, "unverified", None
+
+    chair_answer = _extract_final_answer(chair_raw)
+    if chair_answer != verified_answer:
+        note = "[Replaced Chair answer with verified solver result]"
+        note_entry = {
+            "turn": 3,
+            "name": "Solver",
+            "agent": "Solver",
+            "role": "system",
+            "message": note,
+            "solver_note": True,
+        }
+        transcript.append(note_entry)
+        await _emit_event(
+            on_event,
+            {
+                "type": "turn_message",
+                "turn": 3,
+                "agent_index": -1,
+                "name": "Solver",
+                "name_ja": "Solver",
+                "name_en": "Solver",
+                "role": "system",
+                "engine": "local",
+                "key_slot": "",
+                "message": note,
+                "solver_note": True,
+            },
+        )
+
+    await _emit_event(
+        on_event,
+        {"type": "room_stopped", "reason": "chair", "answer": verified_answer},
+    )
+    return transcript, "chair", verified_answer
+
+
 async def run_room(
     question: str,
     agents: list[dict[str, object]],
@@ -404,6 +754,22 @@ async def run_room(
         return raw.text if hasattr(raw, "text") else str(raw)
 
     try:
+        if (
+            problem_config is not None
+            and "solver" in problem_config
+            and any(str(a.get("role", "")) == "solver" for a in agents)
+            and any(str(a.get("role", "")) == "chair" for a in agents)
+        ):
+            return await _run_solver_flow(
+                question=question,
+                agents=agents,
+                problem_config=problem_config,
+                time_budget_seconds=time_budget_seconds,
+                clock=clock,
+                start=start,
+                on_event=on_event,
+                invoke_with_timeout=_invoke_with_timeout,
+            )
         return await _run_room_loop(
             question=question,
             agents=agents,
