@@ -23,6 +23,7 @@ from config import (
     save_settings,
 )
 from llm_router import LLMRouterError, ProgressEvent, generate_response, split_thinking
+from orchestrator import run_orchestrator
 
 STATIC_DIR = BASE_DIR / "static"
 
@@ -69,6 +70,7 @@ async def update_settings(body: SettingsUpdateRequest) -> dict[str, object]:
         ollama_base_url=current.ollama_base_url,
         groq_model=current.groq_model,
         openrouter_model=current.openrouter_model,
+        orchestrator=current.orchestrator,
     )
     save_settings(updated)
     keys = load_api_keys()
@@ -94,12 +96,20 @@ async def generate(body: GenerateRequest) -> StreamingResponse:
     async def runner() -> None:
         try:
             start_time = time.perf_counter()
-            result = await generate_response(
-                prompt=prompt,
-                settings=settings,
-                keys_by_service=keys,
-                on_progress=on_progress,
-            )
+            if settings.orchestrator:
+                result = await run_orchestrator(
+                    prompt=prompt,
+                    settings=settings,
+                    keys_by_service=keys,
+                    on_progress=on_progress,
+                )
+            else:
+                result = await generate_response(
+                    prompt=prompt,
+                    settings=settings,
+                    keys_by_service=keys,
+                    on_progress=on_progress,
+                )
             elapsed_seconds = time.perf_counter() - start_time
             thinking, answer = split_thinking(result.text)
             await queue.put(

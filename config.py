@@ -19,6 +19,7 @@ ENV_PATH = BASE_DIR / ".env"
 
 DEFAULT_SETTINGS: dict[str, object] = {
     "ENGINE": "local",
+    "ORCHESTRATOR": False,
     "OLLAMA_MODEL": "qwen3:4b-instruct-2507-q4_K_M",
     "OLLAMA_NUM_CTX": 8192,
     "OLLAMA_BASE_URL": "http://127.0.0.1:11434",
@@ -37,10 +38,12 @@ class AppSettings:
     ollama_base_url: str
     groq_model: str
     openrouter_model: str
+    orchestrator: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
             "ENGINE": self.engine,
+            "ORCHESTRATOR": self.orchestrator,
             "OLLAMA_MODEL": self.ollama_model,
             "OLLAMA_NUM_CTX": self.ollama_num_ctx,
             "OLLAMA_BASE_URL": self.ollama_base_url,
@@ -68,6 +71,18 @@ def load_settings(settings_path: Path = SETTINGS_PATH) -> AppSettings:
     if num_ctx <= 0:
         raise ValueError("OLLAMA_NUM_CTX must be a positive integer.")
 
+    orchestrator_raw = raw.get("ORCHESTRATOR", False)
+    if isinstance(orchestrator_raw, bool):
+        orchestrator = orchestrator_raw
+    else:
+        orchestrator_text = str(orchestrator_raw).strip().lower()
+        if orchestrator_text not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
+            raise ValueError(
+                f"Invalid ORCHESTRATOR '{orchestrator_text}' in {settings_path.name}. "
+                "Expected true or false."
+            )
+        orchestrator = orchestrator_text in {"true", "1", "yes", "on"}
+
     return AppSettings(
         engine=engine_raw,  # type: ignore[arg-type]
         ollama_model=str(raw.get("OLLAMA_MODEL", DEFAULT_SETTINGS["OLLAMA_MODEL"])).strip(),
@@ -75,6 +90,7 @@ def load_settings(settings_path: Path = SETTINGS_PATH) -> AppSettings:
         ollama_base_url=str(raw.get("OLLAMA_BASE_URL", DEFAULT_SETTINGS["OLLAMA_BASE_URL"])).rstrip("/"),
         groq_model=str(raw.get("GROQ_MODEL", DEFAULT_SETTINGS["GROQ_MODEL"])).strip(),
         openrouter_model=str(raw.get("OPENROUTER_MODEL", DEFAULT_SETTINGS["OPENROUTER_MODEL"])).strip(),
+        orchestrator=orchestrator,
     )
 
 

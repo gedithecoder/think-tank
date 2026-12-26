@@ -18,12 +18,30 @@ from config import (
     load_settings,
     redact_secrets,
 )
-from llm_router import ProgressEvent, generate_response
+import orchestrator
+from llm_router import GenerationResult, ProgressEvent, generate_response
+from orchestrator import run_orchestrator
+
+
+def _test_settings() -> AppSettings:
+    return AppSettings(
+        engine="local",
+        ollama_model="qwen3:4b-instruct-2507-q4_K_M",
+        ollama_num_ctx=8192,
+        ollama_base_url="http://127.0.0.1:11434",
+        groq_model="llama-3.3-70b-versatile",
+        openrouter_model="qwen/qwen3-4b:free",
+    )
+
+
+def _result(text: str) -> GenerationResult:
+    return GenerationResult(text=text, engine="local", model="test-model")
 
 
 def test_default_settings_and_gitignore() -> None:
     settings = load_settings(BASE_DIR / "settings.json")
     assert settings.engine == "local"
+    assert settings.orchestrator is False
     assert settings.ollama_model == "qwen3:4b-instruct-2507-q4_K_M"
     assert settings.ollama_num_ctx == 8192
 
@@ -190,6 +208,75 @@ def test_redact_secrets_masks_tokens() -> None:
     redacted = redact_secrets(msg, {"groq": ["gsk_abc123456789"]})
     assert "gsk_abc123456789" not in redacted
     assert "[REDACTED]" in redacted
+
+
+def test_orchestrator_bad_json_falls_back_to_normal_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    prompts: list[str] = []
+
+    async def fake_generate_response(
+        prompt: str,
+        settings: AppSettings,
+        keys_by_service: dict[str, list[str]],
+        on_progress: object = None,
+    ) -> GenerationResult:
+        prompts.append(prompt)
+        text = "not JSON" if len(prompts) == 1 else "Normal answer"
+        return _result(text)
+
+    monkeypatch.setattr(orchestrator, "generate_response", fake_generate_response)
+    settings = _test_settings()
+    result = asyncio.run(
+        run_orchestrator(
+            prompt="Question",
+            settings=settings,
+            keys_by_service={"groq": [], "openrouter": []},
+        )
+    )
+
+    assert result.text == "Normal answer"
+    assert len(prompts) == 2
+    assert "Question" in prompts[0]
+    assert prompts[1] == "Question"
+
+
+def test_orchestrator_limits_plan_to_three_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    prompts: list[str] = []
+    plan = json.dumps(
+        [
+            {"objective": f"Objective {index}", "output_format": f"Format {index}"}
+            for index in range(1, 6)
+        ]
+    )
+
+    async def fake_generate_response(
+        prompt: str,
+        settings: AppSettings,
+        keys_by_service: dict[str, list[str]],
+        on_progress: object = None,
+    ) -> GenerationResult:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return _result(plan)
+        if len(prompts) <= 4:
+            return _result(f"Worker answer {len(prompts) - 1}")
+        return _result("Final answer")
+
+    monkeypatch.setattr(orchestrator, "generate_response", fake_generate_response)
+    settings = _test_settings()
+    result = asyncio.run(
+        run_orchestrator(
+            prompt="Question",
+            settings=settings,
+            keys_by_service={"groq": [], "openrouter": []},
+        )
+    )
+
+    assert result.text == "Final answer"
+    assert len(prompts) == 5
+    assert "Objective 1" in prompts[1]
+    assert "Objective 2" in prompts[2]
+    assert "Objective 3" in prompts[3]
+    assert "Objective 4" not in "\n".join(prompts)
 
 
 def test_fastapi_settings_endpoint_never_leaks_keys() -> None:
