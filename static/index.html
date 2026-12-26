@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Think Tank — Engine &amp; Progress Screen</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-alt: #0b1220;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-hover: #0ea5e9;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f1f5f9;
+        --surface: #ffffff;
+        --surface-alt: #f8fafc;
+        --border: #cbd5e1;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #0284c7;
+        --accent-hover: #0369a1;
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 1.5rem;
+    }
+
+    main {
+      max-width: 960px;
+      margin: 0 auto;
+      display: grid;
+      gap: 1.25rem;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.5rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem;
+    }
+
+    .card h2 {
+      margin: 0 0 0.9rem;
+      font-size: 1.05rem;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 1rem;
+    }
+
+    label {
+      display: block;
+      font-size: 0.875rem;
+      font-weight: 600;
+      margin-bottom: 0.35rem;
+    }
+
+    select, input, textarea, button {
+      font: inherit;
+      color: inherit;
+    }
+
+    select, input, textarea {
+      width: 100%;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.6rem 0.75rem;
+    }
+
+    textarea {
+      min-height: 110px;
+      resize: vertical;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-top: 0.85rem;
+      align-items: center;
+    }
+
+    button {
+      background: var(--accent);
+      color: #ffffff;
+      border: none;
+      border-radius: 8px;
+      padding: 0.6rem 1.1rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    button:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .progress-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 0.75rem;
+      margin-bottom: 1rem;
+    }
+
+    .stat {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.75rem;
+    }
+
+    .stat-label {
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+
+    .stat-value {
+      font-size: 1.05rem;
+      font-weight: 700;
+      margin-top: 0.2rem;
+    }
+
+    .status-trying { color: var(--accent); }
+    .status-rate_limited, .status-fallback { color: var(--warn); }
+    .status-completed { color: var(--ok); }
+    .status-failed, .status-error { color: var(--err); }
+
+    .log-list {
+      list-style: none;
+      margin: 0;
+      padding: 0.75rem;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      max-height: 220px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.85rem;
+      display: grid;
+      gap: 0.35rem;
+    }
+
+    .response-box {
+      white-space: pre-wrap;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.9rem;
+      min-height: 90px;
+    }
+
+    .hint {
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Think Tank</h1>
+      <span class="hint" id="config-summary">Loading settings…</span>
+    </header>
+
+    <section class="card" aria-labelledby="settings-heading">
+      <h2 id="settings-heading">Engine Settings</h2>
+      <div class="grid-2">
+        <div>
+          <label for="engine-select">ENGINE</label>
+          <select id="engine-select">
+            <option value="local">local (Ollama only — default)</option>
+            <option value="groq">groq (Groq keys → Ollama fallback)</option>
+            <option value="openrouter">openrouter (OpenRouter keys → Ollama fallback)</option>
+          </select>
+        </div>
+        <div>
+          <label for="ollama-model-input">Ollama Model (from settings.json)</label>
+          <input id="ollama-model-input" type="text" readonly />
+        </div>
+      </div>
+      <div class="actions">
+        <button id="save-settings-btn" type="button">Save Engine</button>
+        <span class="hint" id="settings-status" aria-live="polite"></span>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="progress-heading">
+      <h2 id="progress-heading">Progress Screen</h2>
+      <div class="progress-grid" aria-live="polite">
+        <div class="stat">
+          <div class="stat-label">Active Engine</div>
+          <div class="stat-value" id="prog-engine">local</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Key Number in Use</div>
+          <div class="stat-value" id="prog-key">N/A (Local)</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Status</div>
+          <div class="stat-value" id="prog-status">Idle</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Model</div>
+          <div class="stat-value" id="prog-model">—</div>
+        </div>
+      </div>
+      <ul class="log-list" id="progress-log" aria-label="Progress events">
+        <li class="hint">Waiting for a prompt…</li>
+      </ul>
+    </section>
+
+    <section class="card" aria-labelledby="prompt-heading">
+      <h2 id="prompt-heading">Run Prompt</h2>
+      <form id="prompt-form">
+        <label for="prompt-input">Prompt</label>
+        <textarea id="prompt-input" placeholder="Ask Think Tank anything…" required></textarea>
+        <div class="actions">
+          <button id="run-btn" type="submit">Send Prompt</button>
+        </div>
+      </form>
+      <h2 style="margin-top: 1.25rem;">Response</h2>
+      <div class="response-box" id="response-output" aria-live="polite">No response yet.</div>
+    </section>
+  </main>
+
+  <script>
+    const engineSelect = document.getElementById("engine-select");
+    const ollamaModelInput = document.getElementById("ollama-model-input");
+    const saveSettingsBtn = document.getElementById("save-settings-btn");
+    const settingsStatus = document.getElementById("settings-status");
+    const configSummary = document.getElementById("config-summary");
+
+    const progEngine = document.getElementById("prog-engine");
+    const progKey = document.getElementById("prog-key");
+    const progStatus = document.getElementById("prog-status");
+    const progModel = document.getElementById("prog-model");
+    const progressLog = document.getElementById("progress-log");
+
+    const promptForm = document.getElementById("prompt-form");
+    const promptInput = document.getElementById("prompt-input");
+    const runBtn = document.getElementById("run-btn");
+    const responseOutput = document.getElementById("response-output");
+
+    function formatKeyDisplay(engine, keyNumber, totalKeys) {
+      if (engine === "local" || keyNumber == null) {
+        return "N/A (Local)";
+      }
+      return totalKeys ? `Key #${keyNumber} of ${totalKeys}` : `Key #${keyNumber}`;
+    }
+
+    function appendLog(message, statusClass) {
+      const li = document.createElement("li");
+      if (statusClass) {
+        li.className = `status-${statusClass}`;
+      }
+      li.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
+      progressLog.appendChild(li);
+      progressLog.scrollTop = progressLog.scrollHeight;
+    }
+
+    function updateProgressScreen(ev) {
+      progEngine.textContent = ev.fallback ? `${ev.engine} (fallback)` : ev.engine;
+      progKey.textContent = formatKeyDisplay(ev.engine, ev.key_number, ev.total_keys);
+      progStatus.textContent = ev.status;
+      progStatus.className = `stat-value status-${ev.status}`;
+      progModel.textContent = ev.model || "—";
+      appendLog(ev.message, ev.status);
+    }
+
+    async function loadSettings() {
+      const res = await fetch("/api/settings");
+      const data = await res.json();
+      const s = data.settings;
+      const counts = data.key_counts || {};
+
+      engineSelect.value = s.ENGINE;
+      ollamaModelInput.value = s.OLLAMA_MODEL;
+      configSummary.textContent =
+        `num_ctx: ${s.OLLAMA_NUM_CTX} · Groq keys: ${counts.groq || 0} · OpenRouter keys: ${counts.openrouter || 0}`;
+
+      progEngine.textContent = s.ENGINE;
+      progKey.textContent = s.ENGINE === "local" ? "N/A (Local)" : "Ready";
+      progModel.textContent = s.ENGINE === "local" ? s.OLLAMA_MODEL : (s.ENGINE === "groq" ? s.GROQ_MODEL : s.OPENROUTER_MODEL);
+    }
+
+    saveSettingsBtn.addEventListener("click", async () => {
+      settingsStatus.textContent = "Saving…";
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ engine: engineSelect.value }),
+      });
+      if (res.ok) {
+        await loadSettings();
+        settingsStatus.textContent = "Saved to settings.json";
+      } else {
+        settingsStatus.textContent = "Failed to save settings";
+      }
+    });
+
+    promptForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const prompt = promptInput.value.trim();
+      if (!prompt) return;
+
+      runBtn.disabled = true;
+      progressLog.innerHTML = "";
+      responseOutput.textContent = "Running…";
+
+      try {
+        const res = await fetch("/api/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt }),
+        });
+
+        if (!res.ok || !res.body) {
+          responseOutput.textContent = `Request failed (HTTP ${res.status}).`;
+          return;
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() || "";
+
+          for (const frame of frames) {
+            const lines = frame.split("\n");
+            let eventName = "message";
+            let dataLine = "";
+            for (const line of lines) {
+              if (line.startsWith("event: ")) eventName = line.slice(7).trim();
+              if (line.startsWith("data: ")) dataLine += line.slice(6);
+            }
+            if (!dataLine) continue;
+            const payload = JSON.parse(dataLine);
+
+            if (eventName === "progress") {
+              updateProgressScreen(payload);
+            } else if (eventName === "result") {
+              responseOutput.textContent = payload.text;
+            } else if (eventName === "error") {
+              responseOutput.textContent = `Error: ${payload.message}`;
+            }
+          }
+        }
+      } catch (err) {
+        responseOutput.textContent = `Network error: ${err.message}`;
+      } finally {
+        runBtn.disabled = false;
+      }
+    });
+
+    loadSettings();
+  </script>
+</body>
+</html>
