@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import inspect
 import json
@@ -12,7 +13,8 @@ from typing import Awaitable, Callable
 import httpx
 
 from config import load_api_keys, load_settings, redact_secrets
-from llm_router import _call_ollama, _call_openai_compatible, split_thinking
+from llm_router import split_thinking, wrap_thinking
+from room_tools import bridge_check, bridge_solve, solve_state_space
 
 CallModel = Callable[[str, dict[str, object]], Awaitable[str] | str]
 Clock = Callable[[], float]
@@ -36,17 +38,62 @@ def _parse_key_slot(key_slot: str) -> tuple[str, int]:
     return service, slot
 
 
-async def _default_call_model(prompt: str, agent: dict[str, object]) -> str:
-    """Call the agent's own configured engine and single key slot (no fallback)."""
+def _supports_reasoning_effort(model: str) -> bool:
+    lowered = model.lower()
+    return any(tag in lowered for tag in ("gpt-oss", "o1", "o3", "o4"))
+
+
+def _next_key_slot(key_slot: str, keys_by_service: dict[str, list[str]]) -> str | None:
+    """Return the next key slot for the same engine, wrapping around."""
+    if not key_slot:
+        return None
+    try:
+        service, slot = _parse_key_slot(key_slot)
+    except ValueError:
+        return None
+    service_keys = keys_by_service.get(service, [])
+    total = len(service_keys)
+    if total <= 1:
+        return None
+    next_slot = (slot % total) + 1
+    return f"{service}:{next_slot}"
+
+
+async def _default_call_model(
+    prompt: str,
+    agent: dict[str, object],
+    client: httpx.AsyncClient | None = None,
+) -> str:
+    """Call the agent's own configured engine and single key slot (no cross-engine fallback)."""
     settings = load_settings()
     keys_by_service = load_api_keys()
     engine = str(agent.get("engine", "")).strip().lower()
 
-    async with httpx.AsyncClient() as client:
+    async def _run_with_client(http_client: httpx.AsyncClient) -> str:
         if engine == "local":
-            raw = await _call_ollama(client, prompt, settings, keys_by_service)
-            _, answer = split_thinking(raw)
-            return answer
+            ollama_model = str(agent.get("ollama_model") or settings.ollama_model).strip()
+            url = f"{settings.ollama_base_url}/api/chat"
+            payload: dict[str, object] = {
+                "model": ollama_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "think": False,
+                "options": {
+                    "num_predict": int(agent.get("max_tokens", 250)),
+                    "num_ctx": 4096,
+                    "temperature": float(agent.get("temperature", 0.2)),
+                },
+            }
+            timeout_s = float(agent.get("timeout_seconds", 90.0))
+            response = await http_client.post(url, json=payload, timeout=timeout_s)
+            if response.status_code >= 400:
+                raise RuntimeError(f"Ollama returned HTTP {response.status_code}")
+            data = response.json()
+            msg = data.get("message") or {}
+            content = msg.get("content") or data.get("response") or ""
+            if not content:
+                raise RuntimeError("Ollama returned an empty response.")
+            return str(content)
 
         key_slot = str(agent.get("key_slot", "")).strip()
         service, slot = _parse_key_slot(key_slot)
@@ -61,7 +108,7 @@ async def _default_call_model(prompt: str, agent: dict[str, object]) -> str:
         if service == "groq":
             url = "https://api.groq.com/openai/v1/chat/completions"
             model = settings.groq_model
-            extra_headers = None
+            extra_headers: dict[str, str] = {}
         elif service == "openrouter":
             url = "https://openrouter.ai/api/v1/chat/completions"
             model = settings.openrouter_model
@@ -69,21 +116,157 @@ async def _default_call_model(prompt: str, agent: dict[str, object]) -> str:
         else:
             raise RuntimeError(f"Unsupported engine '{engine}'.")
 
-        status_code, body = await _call_openai_compatible(
-            client,
-            url=url,
-            api_key=api_key,
-            model=model,
-            prompt=prompt,
-            keys_by_service=keys_by_service,
-            extra_headers=extra_headers,
-        )
-        if status_code >= 400:
-            safe_err = redact_secrets(body, keys_by_service)
-            raise RuntimeError(f"{key_slot} failed (HTTP {status_code}): {safe_err}")
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            **extra_headers,
+        }
+        payload: dict[str, object] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": float(agent.get("temperature", 0.2)),
+        }
+        if agent.get("max_tokens") is not None:
+            payload["max_tokens"] = int(agent["max_tokens"])  # type: ignore[arg-type]
+        if agent.get("reasoning_effort") and _supports_reasoning_effort(model):
+            payload["reasoning_effort"] = str(agent["reasoning_effort"])
 
-        _, answer = split_thinking(body)
+        timeout_s = float(agent.get("timeout_seconds", 60.0))
+        response = await http_client.post(url, headers=headers, json=payload, timeout=timeout_s)
+        if response.status_code >= 400:
+            detail = redact_secrets(response.text[:300], keys_by_service)
+            raise RuntimeError(f"{key_slot} failed (HTTP {response.status_code}): {detail}")
+
+        data = response.json()
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"{key_slot} failed: No choices returned by provider.")
+        message = choices[0].get("message") or {}
+        content = message.get("content") or ""
+        if not content:
+            raise RuntimeError(f"{key_slot} failed: Provider returned an empty message.")
+        thinking = message.get("reasoning") or ""
+        raw_text = wrap_thinking(str(thinking), str(content))
+        _, answer = split_thinking(raw_text)
         return answer
+
+    if client is not None:
+        return await _run_with_client(client)
+    async with httpx.AsyncClient() as owned_client:
+        return await _run_with_client(owned_client)
+
+
+def _is_transient_provider_error(exc: Exception) -> bool:
+    """Return True only for HTTP 5xx, HTTP 429, or 'Provider returned an empty message'."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return False
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and (500 <= status_code <= 599 or status_code == 429):
+        return True
+    msg = str(exc)
+    if "Provider returned an empty message" in msg:
+        return True
+    return bool(re.search(r"\bHTTP (?:5\d\d|429)\b", msg))
+
+
+VERIFY_FORMAT_MSG = (
+    'Required format: VERIFY: {"start": [...], "capacities": [...], "target": N}'
+)
+
+
+def _has_line_prefix(message: str, prefix: str) -> bool:
+    return any(line.strip().startswith(prefix) for line in message.splitlines())
+
+
+def _strip_lines_with_prefix(message: str, prefix: str) -> tuple[str, bool]:
+    kept: list[str] = []
+    removed = False
+    for line in message.splitlines():
+        if line.strip().startswith(prefix):
+            removed = True
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip(), removed
+
+
+def _extract_verify_call(
+    message: str,
+    solver: str = "jugs",
+) -> tuple[dict[str, object] | None, str | None]:
+    """Parse strict JSON VERIFY: {"start": [...], "capacities": [...], "target": N}.
+
+    Returns (args_dict, error_message). Returns (None, None) if no VERIFY: line exists.
+    """
+    for line in message.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("VERIFY:"):
+            continue
+        spec = stripped[len("VERIFY:"):].strip()
+        if not spec or not spec.startswith("{"):
+            return None, VERIFY_FORMAT_MSG
+        try:
+            data = json.loads(spec)
+        except json.JSONDecodeError:
+            return None, VERIFY_FORMAT_MSG
+        if not isinstance(data, dict):
+            return None, VERIFY_FORMAT_MSG
+        required_keys = {"sequence"} if solver == "bridge" else {"start", "capacities", "target"}
+        if set(data.keys()) != required_keys:
+            return None, VERIFY_FORMAT_MSG
+        if solver == "bridge":
+            sequence_val = data["sequence"]
+            if not isinstance(sequence_val, list):
+                return None, VERIFY_FORMAT_MSG
+            return data, None
+        start_val = data["start"]
+        cap_val = data["capacities"]
+        target_val = data["target"]
+        if (
+            not isinstance(start_val, list)
+            or not isinstance(cap_val, list)
+            or isinstance(target_val, bool)
+            or not isinstance(target_val, int)
+        ):
+            return None, VERIFY_FORMAT_MSG
+        return data, None
+    return None, None
+
+
+def _solve_verify_call(
+    problem_config: dict[str, object] | None,
+    verify_args: dict[str, object],
+) -> dict[str, object]:
+    solver = str((problem_config or {}).get("solver") or "jugs").strip().lower()
+    if solver == "bridge":
+        times = (problem_config or {}).get("times")
+        if not isinstance(times, list):
+            raise ValueError("bridge problem_config must contain a times list.")
+        sequence = verify_args.get("sequence")
+        if not isinstance(sequence, list):
+            raise ValueError("bridge VERIFY must contain a sequence list.")
+        solved = bridge_solve(times)
+        checked = bridge_check(times, sequence)
+        optimal = checked.get("optimal")
+        if optimal is None:
+            optimal = checked["valid"] and checked["total"] == solved["min_time"]
+        return {
+            **checked,
+            "min_time": solved["min_time"],
+            "sequence": solved["sequence"],
+            "optimal": optimal,
+        }
+    if solver != "jugs":
+        raise ValueError(f"Unsupported problem solver '{solver}'.")
+
+    config = problem_config or {}
+    start = config.get("start", verify_args["start"])
+    capacities = config.get("capacities", verify_args["capacities"])
+    target = config.get("target", verify_args["target"])
+    return solve_state_space(
+        start=tuple(start),  # type: ignore[arg-type]
+        capacities=tuple(capacities),  # type: ignore[arg-type]
+        target=int(target),  # type: ignore[arg-type]
+    )
 
 
 def _build_prompt(
@@ -91,9 +274,10 @@ def _build_prompt(
     agent: dict[str, object],
     transcript: list[dict[str, object]],
 ) -> str:
+    recent = transcript[-4:]
     conversation = "\n".join(
         f"{entry['name']} ({entry['role']}): {entry['message']}"
-        for entry in transcript
+        for entry in recent
     )
     if not conversation:
         conversation = "(none)"
@@ -111,9 +295,10 @@ def _build_bid_prompt(
     agent: dict[str, object],
     transcript: list[dict[str, object]],
 ) -> str:
+    recent = transcript[-4:]
     conversation = "\n".join(
         f"{entry['name']} ({entry['role']}): {entry['message']}"
-        for entry in transcript
+        for entry in recent
     )
     if not conversation:
         conversation = "(none)"
@@ -140,17 +325,21 @@ def _parse_bid(raw: str) -> float:
     return max(0.0, min(1.0, bid))
 
 
-def _extract_final_answer(message: str) -> str | None:
+def _extract_prefixed_answer(message: str, prefix: str = "FINAL:") -> str | None:
     lines = message.splitlines()
     for index, line in enumerate(lines):
         stripped = line.strip()
-        if not stripped.startswith("FINAL:"):
+        if not stripped.startswith(prefix):
             continue
-        after_prefix = stripped[len("FINAL:"):].lstrip()
+        after_prefix = stripped[len(prefix):].lstrip()
         tail_lines = lines[index + 1:]
         combined = "\n".join([after_prefix, *tail_lines]).strip()
         return combined or message.strip()
     return None
+
+
+def _extract_final_answer(message: str) -> str | None:
+    return _extract_prefixed_answer(message, "FINAL:")
 
 
 async def _emit_event(callback: EventCallback | None, payload: dict[str, object]) -> None:
@@ -184,6 +373,7 @@ async def run_room(
     bidding: bool = False,
     cancel_event: asyncio.Event | None = None,
     on_event: EventCallback | None = None,
+    problem_config: dict[str, object] | None = None,
 ) -> tuple[list[dict[str, object]], str, str | None]:
     """Run agents sequentially under a time budget and return (transcript, reason, answer)."""
     model_call = call_model or _default_call_model
@@ -194,20 +384,85 @@ async def run_room(
     last_spoke_turn: dict[int, int] = {i: -(len(agents) - i) for i in range(len(agents))}
     last_speaker: int | None = None
     round_robin_cursor = 0
+    verify_state: dict[str, bool] = {"succeeded": False, "failed": False}
     start = clock()
     turn_number = 0
+    shared_client = httpx.AsyncClient() if call_model is None else None
 
-    async def _invoke_with_timeout(prompt: str, agent: dict[str, object], remaining: float) -> str:
-        agent_timeout = float(agent.get("timeout_seconds", 60.0))
+    async def _invoke_with_timeout(prompt: str, target_agent: dict[str, object], remaining: float) -> str:
+        agent_timeout = float(target_agent.get("timeout_seconds", 60.0))
         timeout = min(agent_timeout, max(0.05, remaining - 5.0))
-        coro_or_val = model_call(prompt, agent)
+        if shared_client is not None:
+            coro_or_val: object = _default_call_model(prompt, target_agent, client=shared_client)
+        else:
+            assert call_model is not None
+            coro_or_val = call_model(prompt, target_agent)
         if inspect.isawaitable(coro_or_val):
             raw = await asyncio.wait_for(coro_or_val, timeout=timeout)
         else:
             raw = coro_or_val
         return raw.text if hasattr(raw, "text") else str(raw)
 
-    while turn_number < max_turns and len(skipped) < len(agents):
+    try:
+        return await _run_room_loop(
+            question=question,
+            agents=agents,
+            time_budget_seconds=time_budget_seconds,
+            max_turns=max_turns,
+            clock=clock,
+            bidding=bidding,
+            cancel_event=cancel_event,
+            on_event=on_event,
+            keys_by_service=keys_by_service,
+            transcript=transcript,
+            skipped=skipped,
+            consecutive_passes=consecutive_passes,
+            last_spoke_turn=last_spoke_turn,
+            last_speaker=last_speaker,
+            round_robin_cursor=round_robin_cursor,
+            start=start,
+            turn_number=turn_number,
+            verify_state=verify_state,
+            invoke_with_timeout=_invoke_with_timeout,
+            problem_config=problem_config,
+        )
+    finally:
+        if shared_client is not None:
+            await shared_client.aclose()
+
+
+async def _run_room_loop(
+    *,
+    question: str,
+    agents: list[dict[str, object]],
+    time_budget_seconds: float,
+    max_turns: int,
+    clock: Clock,
+    bidding: bool,
+    cancel_event: asyncio.Event | None,
+    on_event: EventCallback | None,
+    keys_by_service: dict[str, list[str]],
+    transcript: list[dict[str, object]],
+    skipped: set[int],
+    consecutive_passes: dict[int, int],
+    last_spoke_turn: dict[int, int],
+    last_speaker: int | None,
+    round_robin_cursor: int,
+    start: float,
+    turn_number: int,
+    verify_state: dict[str, bool],
+    invoke_with_timeout: Callable[[str, dict[str, object], float], Awaitable[str]],
+    problem_config: dict[str, object] | None,
+) -> tuple[list[dict[str, object]], str, str | None]:
+
+    while turn_number < max_turns:
+        if len(skipped) >= len(agents):
+            await _emit_event(
+                on_event,
+                {"type": "room_stopped", "reason": "all_failed", "answer": None},
+            )
+            return transcript, "all_failed", None
+
         if cancel_event is not None and cancel_event.is_set():
             await _emit_event(on_event, {"type": "room_stopped", "reason": "cancelled", "answer": None})
             return transcript, "cancelled", None
@@ -238,7 +493,7 @@ async def run_room(
                     return transcript, "time", None
                 bid_prompt = _build_bid_prompt(question, agents[idx], transcript)
                 try:
-                    bid_raw = await _invoke_with_timeout(bid_prompt, agents[idx], rem_now)
+                    bid_raw = await invoke_with_timeout(bid_prompt, agents[idx], rem_now)
                     bid_val = _parse_bid(bid_raw)
                 except Exception:
                     bid_val = 0.0
@@ -269,20 +524,38 @@ async def run_room(
         await _emit_event(on_event, {"type": "turn_started", "turn": turn_number, **meta})
 
         prompt = _build_prompt(question, agent, transcript)
-        remaining_now = (
-            time_budget_seconds - (clock() - start)
-            if (bidding and len(eligible) > 1)
-            else remaining
-        )
+        if bidding and len(eligible) > 1:
+            call_start_elapsed = clock() - start
+            remaining_now = time_budget_seconds - call_start_elapsed
+        else:
+            call_start_elapsed = elapsed
+            remaining_now = remaining
         if remaining_now < 10.0:
             await _emit_event(on_event, {"type": "room_stopped", "reason": "time", "answer": None})
             return transcript, "time", None
 
+        key_slot_used = str(meta.get("key_slot") or "")
+        key_slot_retry = False
         try:
-            message = await _invoke_with_timeout(prompt, agent, remaining_now)
+            try:
+                message = await invoke_with_timeout(prompt, agent, remaining_now)
+            except Exception as first_exc:
+                rem_for_retry = time_budget_seconds - (clock() - start)
+                if _is_transient_provider_error(first_exc) and rem_for_retry > 15.0:
+                    next_slot = _next_key_slot(key_slot_used, keys_by_service)
+                    retry_agent = dict(agent)
+                    if next_slot is not None:
+                        retry_agent["key_slot"] = next_slot
+                        key_slot_used = next_slot
+                        key_slot_retry = True
+                    message = await invoke_with_timeout(prompt, retry_agent, rem_for_retry)
+                else:
+                    raise
         except Exception as exc:
             skipped.add(chosen_index)
             safe_err = redact_secrets(str(exc), keys_by_service) or exc.__class__.__name__
+            elapsed = clock() - start
+            call_elapsed = round(max(0.0, elapsed - call_start_elapsed), 1)
             entry: dict[str, object] = {
                 "turn": turn_number,
                 "name": name,
@@ -290,23 +563,36 @@ async def run_room(
                 "role": role,
                 "message": f"ERROR: {safe_err}",
                 "error": safe_err,
+                "elapsed_seconds": call_elapsed,
             }
             transcript.append(entry)
-            elapsed = clock() - start
             print(f"Turn {turn_number}: {name} ({role}) - {elapsed:.3f} seconds")
             await _emit_event(
                 on_event,
-                {"type": "turn_error", "turn": turn_number, "error": safe_err, **meta},
+                {
+                    "type": "turn_error",
+                    "turn": turn_number,
+                    "error": safe_err,
+                    "elapsed_seconds": call_elapsed,
+                    **meta,
+                },
             )
             await _emit_event(
                 on_event,
                 {"type": "turn_skipped", "turn": turn_number, "reason": "error", **meta},
             )
+            if len(skipped) >= len(agents):
+                await _emit_event(
+                    on_event,
+                    {"type": "room_stopped", "reason": "all_failed", "answer": None},
+                )
+                return transcript, "all_failed", None
             continue
 
         last_speaker = chosen_index
         last_spoke_turn[chosen_index] = turn_number
         elapsed = clock() - start
+        call_elapsed = round(max(0.0, elapsed - call_start_elapsed), 1)
         print(f"Turn {turn_number}: {name} ({role}) - {elapsed:.3f} seconds")
 
         if message.strip() == "PASS":
@@ -317,27 +603,141 @@ async def run_room(
             )
         else:
             consecutive_passes[chosen_index] = 0
+
+            # Role limits: only Chair may emit FINAL:; only Math Checker may emit VERIFY:
+            if role != "chair" and _has_line_prefix(message, "FINAL:"):
+                cleaned, removed = _strip_lines_with_prefix(message, "FINAL:")
+                if removed:
+                    note = "[Removed unauthorized final-answer line from non-chair agent]"
+                    message = f"{cleaned}\n{note}".strip() if cleaned else note
+
+            if role != "checker" and _has_line_prefix(message, "VERIFY:"):
+                cleaned, _ = _strip_lines_with_prefix(message, "VERIFY:")
+                message = cleaned or "(removed unauthorized VERIFY)"
+
             entry = {
                 "turn": turn_number,
                 "name": name,
                 "agent": name,
                 "role": role,
                 "message": message,
+                "elapsed_seconds": call_elapsed,
+                "key_slot_used": key_slot_used,
             }
             transcript.append(entry)
             await _emit_event(
                 on_event,
-                {"type": "turn_message", "turn": turn_number, "message": message, **meta},
+                {
+                    "type": "turn_message",
+                    "turn": turn_number,
+                    "message": message,
+                    "elapsed_seconds": call_elapsed,
+                    "key_slot_used": key_slot_used,
+                    "key_slot_retry": key_slot_retry,
+                    **meta,
+                },
             )
 
-            if role == "chair":
-                answer = _extract_final_answer(message)
-                if answer is not None:
+            if role == "checker":
+                solver = str((problem_config or {}).get("solver") or "jugs").strip().lower()
+                verify_args, verify_err = _extract_verify_call(message, solver)
+                if verify_err is not None:
+                    # One retry for malformed VERIFY: line
+                    rem_retry = time_budget_seconds - (clock() - start)
+                    if rem_retry > 10.0:
+                        retry_prompt = f"{prompt}\n\nYour VERIFY line was invalid. {verify_err}"
+                        try:
+                            retry_msg = await invoke_with_timeout(retry_prompt, agent, rem_retry)
+                            verify_args, verify_err = _extract_verify_call(retry_msg, solver)
+                        except Exception as retry_exc:
+                            verify_args = None
+                            verify_err = str(retry_exc)
+
+                if verify_err is not None:
+                    verify_state["failed"] = True
+                    verify_state["succeeded"] = False
+                elif verify_args is not None:
+                    verify_start = clock()
+                    try:
+                        verify_result = _solve_verify_call(problem_config, verify_args)
+                        if solver == "bridge":
+                            verified = (
+                                verify_result.get("valid") is True
+                                and verify_result.get("total") == verify_result.get("min_time")
+                                and verify_result.get("optimal") is True
+                            )
+                        else:
+                            verified = verify_result.get("min_pours") is not None
+                        if not verified:
+                            verify_state["failed"] = True
+                            verify_state["succeeded"] = False
+                        else:
+                            verify_state["succeeded"] = True
+                            verify_state["failed"] = False
+                        verify_text = f"VERIFY result: {json.dumps(verify_result)}"
+                    except Exception as verify_exc:
+                        verify_state["failed"] = True
+                        verify_state["succeeded"] = False
+                        verify_text = f"VERIFY error: {verify_exc}"
+                    verify_elapsed = round(max(0.0, clock() - verify_start), 1)
+                    verify_entry: dict[str, object] = {
+                        "turn": turn_number,
+                        "name": "Verifier",
+                        "agent": "Verifier",
+                        "role": "system",
+                        "message": verify_text,
+                        "elapsed_seconds": verify_elapsed,
+                        "verify": True,
+                    }
+                    transcript.append(verify_entry)
                     await _emit_event(
                         on_event,
-                        {"type": "room_stopped", "reason": "chair", "answer": answer},
+                        {
+                            "type": "turn_message",
+                            "turn": turn_number,
+                            "agent_index": -1,
+                            "name": "Verifier",
+                            "name_ja": "Verifier",
+                            "name_en": "Verifier",
+                            "role": "system",
+                            "engine": "local",
+                            "key_slot": "",
+                            "message": verify_text,
+                            "elapsed_seconds": verify_elapsed,
+                            "verify": True,
+                        },
                     )
-                    return transcript, "chair", answer
+
+            if role == "chair":
+                if verify_state["failed"]:
+                    unverified_answer = (
+                        _extract_prefixed_answer(message, "UNVERIFIED:")
+                        or _extract_final_answer(message)
+                    )
+                    if unverified_answer is not None:
+                        await _emit_event(
+                            on_event,
+                            {
+                                "type": "room_stopped",
+                                "reason": "unverified",
+                                "answer": unverified_answer,
+                            },
+                        )
+                        return transcript, "unverified", unverified_answer
+                else:
+                    has_checker = any(a.get("role") == "checker" for a in agents)
+                    checker_spoke = any(
+                        e.get("role") == "checker" and not e.get("error")
+                        for e in transcript[:-1]
+                    )
+                    if not (turn_number <= 2 and has_checker and not checker_spoke):
+                        answer = _extract_final_answer(message)
+                        if answer is not None:
+                            await _emit_event(
+                                on_event,
+                                {"type": "room_stopped", "reason": "chair", "answer": answer},
+                            )
+                            return transcript, "chair", answer
 
         active_after = [i for i in range(len(agents)) if i not in skipped]
         if active_after and all(consecutive_passes.get(i, 0) >= 2 for i in active_after):

@@ -4,6 +4,8 @@
       "id": "river-crossing-lantern",
       "title_ja": "夜の橋渡り問題",
       "title_en": "Midnight Bridge Crossing",
+      "solver": "bridge",
+      "times": [1, 2, 5, 10],
       "problem": "Four people need to cross a narrow bridge at night with one lantern. At most two people can cross together, and the lantern must be carried on every crossing. Their crossing times are 1, 2, 5, and 10 minutes. When two cross together, they move at the slower person's pace. What is the minimum total time in minutes for all four to cross, and what is the exact sequence of crossings?"
     },
     {
@@ -28,6 +30,10 @@
       "id": "water-jug-measurement",
       "title_ja": "水差しによる計量",
       "title_en": "Three-Jug Measurement",
+      "solver": "jugs",
+      "capacities": [8, 5, 3],
+      "start": [8, 0, 0],
+      "target": 4,
       "problem": "You have an 8-liter jug full of water, and empty 5-liter and 3-liter jugs with no markings. Using the minimum number of pours, how can you measure out exactly 4 liters?"
     }
   ],
@@ -46,6 +52,9 @@
           "engine": "groq",
           "key_slot": "groq:1",
           "timeout_seconds": 60,
+          "max_tokens": 300,
+          "reasoning_effort": "low",
+          "temperature": 0.2,
           "system_prompt": "You are the Researcher. Restate the problem clearly, list all given facts, constraints, and edge cases, and avoid jumping to conclusions."
         },
         {
@@ -53,10 +62,13 @@
           "name_ja": "検証者",
           "name_en": "Math Checker",
           "role": "checker",
-          "engine": "openrouter",
-          "key_slot": "openrouter:1",
+          "engine": "groq",
+          "key_slot": "groq:4",
           "timeout_seconds": 120,
-          "system_prompt": "You are the Math Checker. Keep your reply under 120 words. Check the Researcher's and Skeptic's arithmetic and sequence only."
+          "max_tokens": 300,
+          "reasoning_effort": "low",
+          "temperature": 0.2,
+          "system_prompt": "Write your check as a numbered sequence in the format {\"crossers\": [..], \"direction\": \"forward\" or \"back\"} on one line per step, under 80 words. Never write the word FINAL."
         },
         {
           "id": "skeptic",
@@ -66,6 +78,9 @@
           "engine": "groq",
           "key_slot": "groq:2",
           "timeout_seconds": 60,
+          "max_tokens": 250,
+          "reasoning_effort": "low",
+          "temperature": 0.2,
           "system_prompt": "You are the Skeptic. Look for hidden assumptions, missing conditions, off-by-one errors, or counterexamples."
         },
         {
@@ -76,7 +91,70 @@
           "engine": "groq",
           "key_slot": "groq:3",
           "timeout_seconds": 60,
+          "max_tokens": 500,
+          "reasoning_effort": "low",
+          "temperature": 0.2,
           "system_prompt": "You are the Chair. Synthesize the team's findings, resolve disagreements, and when the answer is verified and agreed, write a line starting with FINAL: followed by the concise final answer."
+        }
+      ]
+    },
+    {
+      "id": "local_standard",
+      "name_ja": "ローカル標準チーム",
+      "name_en": "Local Standard Panel",
+      "local_enabled": true,
+      "agents": [
+        {
+          "id": "researcher",
+          "name_ja": "調査員",
+          "name_en": "Researcher",
+          "role": "researcher",
+          "engine": "local",
+          "key_slot": "",
+          "ollama_model": "qwen3:1.7b",
+          "max_tokens": 250,
+          "temperature": 0.2,
+          "timeout_seconds": 90,
+          "system_prompt": "Restate the problem with the given facts only, under 80 words."
+        },
+        {
+          "id": "math_checker",
+          "name_ja": "検証者",
+          "name_en": "Math Checker",
+          "role": "checker",
+          "engine": "local",
+          "key_slot": "",
+          "ollama_model": "qwen3:1.7b",
+          "max_tokens": 250,
+          "temperature": 0.2,
+          "timeout_seconds": 90,
+          "system_prompt": "Write your check as a numbered sequence in the format {\"crossers\": [..], \"direction\": \"forward\" or \"back\"} on one line per step, under 80 words. Never write the word FINAL."
+        },
+        {
+          "id": "skeptic",
+          "name_ja": "懐疑派",
+          "name_en": "Skeptic",
+          "role": "skeptic",
+          "engine": "local",
+          "key_slot": "",
+          "ollama_model": "qwen3:1.7b",
+          "max_tokens": 250,
+          "temperature": 0.2,
+          "timeout_seconds": 90,
+          "system_prompt": "Name one missing condition or wrong assumption, or reply PASS."
+        },
+        {
+          "id": "chair",
+          "name_ja": "議長",
+          "name_en": "Chair",
+          "role": "chair",
+          "engine": "local",
+          "key_slot": "",
+          "ollama_model": "qwen3:1.7b",
+          "max_tokens": 250,
+          "temperature": 0.2,
+          "timeout_seconds": 90,
+          "system_prompt": "Write FINAL: only after the Math Checker's result is in the transcript."
         }
       ]
     }

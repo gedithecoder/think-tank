@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import mimetypes
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -12,14 +11,13 @@ from pathlib import Path
 from typing import AsyncIterator, Literal
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from config import BASE_DIR, load_api_keys, redact_secrets
 from room import CallModel, Clock, run_room
 
 PRESETS_PATH = BASE_DIR / "room_presets.json"
-ROOM_STATIC_DIR = BASE_DIR / "static" / "room"
 RETENTION_SECONDS = 1800.0  # 30 minutes
 ALLOWED_GROQ_SLOTS = {f"groq:{i}" for i in range(1, 5)}
 ALLOWED_OPENROUTER_SLOTS = {f"openrouter:{i}" for i in range(1, 4)}
@@ -55,8 +53,6 @@ _ROOMS: dict[str, RoomSession] = {}
 
 def load_presets(presets_path: Path = PRESETS_PATH) -> dict[str, object]:
     raw_text = presets_path.read_text(encoding="utf-8")
-    if "qwen3:1.7b" in raw_text:
-        raise ValueError("qwen3:1.7b is not allowed in room_presets.json.")
     data = json.loads(raw_text)
     if not isinstance(data, dict):
         raise ValueError("room_presets.json must be a JSON object.")
@@ -79,6 +75,9 @@ def validate_agent_set(agent_set: dict[str, object]) -> None:
             raise ValueError("Each agent entry must be an object.")
         engine = str(agent.get("engine", "")).strip().lower()
         key_slot = str(agent.get("key_slot", "")).strip().lower()
+        model_name = str(agent.get("ollama_model") or agent.get("model") or "").strip()
+        if model_name == "qwen3:1.7b" and engine != "local":
+            raise ValueError("qwen3:1.7b is only allowed on agents with engine 'local'.")
         if engine == "local":
             if not local_enabled:
                 raise ValueError("Preset uses engine 'local' without local_enabled: true.")
@@ -196,6 +195,10 @@ async def start_room_session(
     _publish_event(session, agent_list_payload, keys)
 
     async def on_event(ev: dict[str, object]) -> None:
+        if ev.get("type") == "turn_message" and ev.get("role") != "system" and ev.get("key_slot_used"):
+            slot = str(ev["key_slot_used"])
+            slot_label = f"{slot} (retry)" if ev.get("key_slot_retry") else slot
+            ev = {**ev, "role": f"{ev.get('role', '')} · {slot_label}".strip(" ·")}
         _publish_event(session, ev, keys)
 
     async def runner() -> None:
@@ -209,6 +212,7 @@ async def start_room_session(
                 on_event=on_event,
                 call_model=call_model,
                 clock=clock,
+                problem_config=problem,
             )
         except Exception as exc:
             safe_err = redact_secrets(str(exc), keys) or exc.__class__.__name__
@@ -289,23 +293,3 @@ async def post_room_cancel(room_id: str) -> dict[str, object]:
         raise HTTPException(status_code=404, detail="Room not found.")
     session.cancel_event.set()
     return {"room_id": room_id, "status": "cancelling"}
-
-
-@router.get("/room")
-async def room_ui_index() -> FileResponse:
-    index_file = ROOM_STATIC_DIR / "index.html"
-    if not index_file.exists():
-        raise HTTPException(status_code=404, detail="Room UI has not been built yet.")
-    return FileResponse(index_file)
-
-
-@router.get("/room/{asset_path:path}")
-async def room_ui_asset(asset_path: str) -> FileResponse:
-    if not asset_path:
-        return await room_ui_index()
-    target = (ROOM_STATIC_DIR / asset_path).resolve()
-    root = ROOM_STATIC_DIR.resolve()
-    if root not in target.parents or not target.is_file():
-        raise HTTPException(status_code=404, detail="Asset not found.")
-    media_type, _ = mimetypes.guess_type(str(target))
-    return FileResponse(target, media_type=media_type)

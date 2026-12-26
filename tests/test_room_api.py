@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import room_api
-from app import app
+from room_server import app
 from config import BASE_DIR
 from room import run_room
 from room_api import StartRoomRequest, _ROOMS, load_presets, start_room_session, validate_agent_set
@@ -169,12 +169,67 @@ def test_preset_validation_rejects_no_chair_and_unenabled_local() -> None:
         validate_agent_set(local_disabled)
 
 
-def test_qwen_1_7b_not_in_room_presets() -> None:
-    raw = (BASE_DIR / "room_presets.json").read_text(encoding="utf-8")
-    assert "qwen3:1.7b" not in raw
+def test_qwen_1_7b_allowed_only_on_local_agents() -> None:
     presets = load_presets()
     assert len(presets["problems"]) >= 4
     assert any(s["id"] == "standard" for s in presets["agent_sets"])
+    assert any(s["id"] == "local_standard" for s in presets["agent_sets"])
+
+    for agent_set in presets["agent_sets"]:
+        validate_agent_set(agent_set)
+        for agent in agent_set["agents"]:
+            if agent.get("ollama_model") == "qwen3:1.7b":
+                assert agent["engine"] == "local"
+
+    bad_groq = {
+        "id": "bad-groq-17b",
+        "agents": [
+            {
+                "name": "Chair",
+                "role": "chair",
+                "engine": "groq",
+                "key_slot": "groq:1",
+                "ollama_model": "qwen3:1.7b",
+            }
+        ],
+    }
+    with pytest.raises(ValueError, match="local"):
+        validate_agent_set(bad_groq)
+
+    bad_openrouter = {
+        "id": "bad-or-17b",
+        "agents": [
+            {
+                "name": "Chair",
+                "role": "chair",
+                "engine": "openrouter",
+                "key_slot": "openrouter:1",
+                "ollama_model": "qwen3:1.7b",
+            }
+        ],
+    }
+    with pytest.raises(ValueError, match="local"):
+        validate_agent_set(bad_openrouter)
+
+
+def test_local_standard_has_no_groq_or_openrouter() -> None:
+    presets = load_presets()
+    local_set = next(s for s in presets["agent_sets"] if s["id"] == "local_standard")
+    assert local_set["local_enabled"] is True
+    assert len(local_set["agents"]) == 4
+    for agent in local_set["agents"]:
+        assert agent["engine"] == "local"
+        assert agent["ollama_model"] == "qwen3:1.7b"
+
+
+def test_standard_agent_set_has_no_openrouter_unless_opted_in() -> None:
+    presets = load_presets()
+    standard = next(s for s in presets["agent_sets"] if s["id"] == "standard")
+    for agent in standard["agents"]:
+        if agent["engine"] == "openrouter":
+            assert agent.get("allow_openrouter") is True
+        else:
+            assert agent["engine"] == "groq"
 
 
 def test_no_key_value_in_any_event(monkeypatch) -> None:
