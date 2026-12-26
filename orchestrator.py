@@ -6,7 +6,13 @@ import json
 from typing import Awaitable, Callable
 
 from config import AppSettings
-from llm_router import GenerationResult, LLMRouterError, ProgressEvent, generate_response
+from llm_router import (
+    GenerationResult,
+    LLMRouterError,
+    ProgressEvent,
+    generate_response,
+    split_thinking,
+)
 
 MAX_SUBTASKS = 3
 ProgressCallback = Callable[[ProgressEvent], Awaitable[None]]
@@ -81,7 +87,13 @@ async def run_orchestrator(
     )
 
     try:
-        subtasks = parse_subtasks(planner_result.text)
+        _, planner_answer = split_thinking(planner_result.text)
+        planner_json = "\n".join(
+            line
+            for line in planner_answer.splitlines()
+            if line.strip().lower() not in {"```", "```json"}
+        )
+        subtasks = parse_subtasks(planner_json)
     except (json.JSONDecodeError, TypeError, ValueError):
         print("Planner returned invalid JSON; using normal single-answer path")
         return await _call_model(
@@ -96,6 +108,7 @@ async def run_orchestrator(
     worker_answers: list[str] = []
     for index, subtask in enumerate(subtasks, start=1):
         worker_prompt = (
+            f"Original question:\n{prompt}\n\n"
             f"Objective:\n{subtask['objective']}\n\n"
             f"Required output format:\n{subtask['output_format']}"
         )
@@ -108,6 +121,8 @@ async def run_orchestrator(
         )
         worker_answers.append(worker_result.text)
         print(f"Worker {index} of {len(subtasks)} done")
+        if len(subtasks) == 1:
+            return worker_result
 
     answers_text = "\n\n".join(
         f"Worker {index} answer:\n{answer}"

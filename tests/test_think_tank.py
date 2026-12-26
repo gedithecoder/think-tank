@@ -279,6 +279,41 @@ def test_orchestrator_limits_plan_to_three_workers(monkeypatch: pytest.MonkeyPat
     assert "Objective 4" not in "\n".join(prompts)
 
 
+def test_orchestrator_parses_thinking_and_json_fence(monkeypatch: pytest.MonkeyPatch) -> None:
+    prompts: list[str] = []
+    planner_text = (
+        "<think>Planner reasoning</think>"
+        "```json\n"
+        '[{"objective": "Explain the answer", "output_format": "A short paragraph"}]\n'
+        "```"
+    )
+
+    async def fake_generate_response(
+        prompt: str,
+        settings: AppSettings,
+        keys_by_service: dict[str, list[str]],
+        on_progress: object = None,
+    ) -> GenerationResult:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return _result(planner_text)
+        return _result("Direct worker answer")
+
+    monkeypatch.setattr(orchestrator, "generate_response", fake_generate_response)
+    result = asyncio.run(
+        run_orchestrator(
+            prompt="Original question",
+            settings=_test_settings(),
+            keys_by_service={"groq": [], "openrouter": []},
+        )
+    )
+
+    assert result.text == "Direct worker answer"
+    assert len(prompts) == 2
+    assert "Original question:\nOriginal question" in prompts[1]
+    assert "Objective:\nExplain the answer" in prompts[1]
+
+
 def test_fastapi_settings_endpoint_never_leaks_keys() -> None:
     client = TestClient(app)
     res_index = client.get("/")
