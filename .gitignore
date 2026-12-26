@@ -2,3 +2,6 @@
 __pycache__/
 .pytest_cache/
 .pytest_cache/
+run.log
+.vscode/
+bench_results_*.json

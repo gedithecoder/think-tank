@@ -1,0 +1,42 @@
+[
+  {
+    "question": "17 sheep, all but 9 run away. The farmer buys 4 more, and 2 of the sheep die. How many sheep are left?",
+    "answer": 11
+  },
+  {
+    "question": "A shop sells pens at 3 for $2. How much do 12 pens cost?",
+    "answer": 8
+  },
+  {
+    "question": "A train travels at 60 km/h for 2.5 hours. How far does it go in km?",
+    "answer": 150
+  },
+  {
+    "question": "What is the sum of the integers from 1 to 100?",
+    "answer": 5050
+  },
+  {
+    "question": "A shirt costs $50. It is 20% off, then 10% tax is added to the discounted price. What is the final price in dollars?",
+    "answer": 44
+  },
+  {
+    "question": "One pipe fills a tank in 4 hours and another in 6 hours. Together, how many hours to fill it?",
+    "answer": 2.4
+  },
+  {
+    "question": "What is 15% of 240?",
+    "answer": 36
+  },
+  {
+    "question": "Ali is twice as old as Bo. In 5 years their ages will add up to 40. How old is Ali now?",
+    "answer": 20
+  },
+  {
+    "question": "How many days are in a leap year?",
+    "answer": 366
+  },
+  {
+    "question": "A box holds 12 eggs. How many eggs are in 7 boxes?",
+    "answer": 84
+  }
+]
