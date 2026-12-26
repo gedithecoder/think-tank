@@ -44,6 +44,28 @@ class LLMRouterError(RuntimeError):
     """Raised when the configured engine (and any fallback) cannot complete the request."""
 
 
+def wrap_thinking(thinking: str, answer: str) -> str:
+    """Wrap non-empty model reasoning in tags so it remains part of the response text."""
+    if not thinking:
+        return answer
+    return f"<think>{thinking}</think>{answer}"
+
+
+def split_thinking(text: str) -> tuple[str, str]:
+    """Split tagged model reasoning from the answer text."""
+    start = text.find("<think>")
+    if start == -1:
+        return "", text
+
+    end = text.find("</think>", start + len("<think>"))
+    if end == -1:
+        return "", text
+
+    thinking = text[start + len("<think>"):end]
+    answer = text[:start] + text[end + len("</think>"):]
+    return thinking, answer
+
+
 async def _emit(callback: ProgressCallback | None, event: ProgressEvent) -> None:
     if callback is not None:
         await callback(event)
@@ -73,7 +95,8 @@ async def _call_ollama(
     content = message.get("content") or data.get("response") or ""
     if not content:
         raise LLMRouterError("Ollama returned an empty response.")
-    return str(content)
+    thinking = message.get("thinking") or ""
+    return wrap_thinking(str(thinking), str(content))
 
 
 async def _call_openai_compatible(
@@ -106,10 +129,12 @@ async def _call_openai_compatible(
     choices = data.get("choices") or []
     if not choices:
         return 502, "No choices returned by provider."
-    content = (choices[0].get("message") or {}).get("content") or ""
+    message = choices[0].get("message") or {}
+    content = message.get("content") or ""
     if not content:
         return 502, "Provider returned an empty message."
-    return response.status_code, str(content)
+    thinking = message.get("reasoning") or ""
+    return response.status_code, wrap_thinking(str(thinking), str(content))
 
 
 async def generate_response(

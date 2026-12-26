@@ -190,6 +190,31 @@
       min-height: 90px;
     }
 
+    .response-time {
+      margin-top: 0.6rem;
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
+
+    .thinking-panel {
+      margin-top: 0.75rem;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.75rem;
+    }
+
+    .thinking-panel summary {
+      cursor: pointer;
+      font-weight: 600;
+    }
+
+    .thinking-output {
+      margin-top: 0.75rem;
+      white-space: pre-wrap;
+      color: var(--muted);
+    }
+
     .hint {
       font-size: 0.85rem;
       color: var(--muted);
@@ -261,6 +286,11 @@
       </form>
       <h2 style="margin-top: 1.25rem;">Response</h2>
       <div class="response-box" id="response-output" aria-live="polite">No response yet.</div>
+      <div class="response-time" id="response-time" aria-live="polite"></div>
+      <details class="thinking-panel" id="thinking-panel" hidden>
+        <summary>Thinking process</summary>
+        <div class="thinking-output" id="thinking-output"></div>
+      </details>
     </section>
   </main>
 
@@ -281,6 +311,9 @@
     const promptInput = document.getElementById("prompt-input");
     const runBtn = document.getElementById("run-btn");
     const responseOutput = document.getElementById("response-output");
+    const responseTime = document.getElementById("response-time");
+    const thinkingPanel = document.getElementById("thinking-panel");
+    const thinkingOutput = document.getElementById("thinking-output");
 
     function formatKeyDisplay(engine, keyNumber, totalKeys) {
       if (engine === "local" || keyNumber == null) {
@@ -347,6 +380,10 @@
       runBtn.disabled = true;
       progressLog.innerHTML = "";
       responseOutput.textContent = "Running…";
+      responseTime.textContent = "";
+      thinkingPanel.hidden = true;
+      thinkingPanel.open = false;
+      thinkingOutput.textContent = "";
 
       try {
         const res = await fetch("/api/generate", {
@@ -387,6 +424,16 @@
               updateProgressScreen(payload);
             } else if (eventName === "result") {
               responseOutput.textContent = payload.text;
+              responseTime.textContent =
+                `Responded in ${Number(payload.elapsed_seconds).toFixed(2)} seconds`;
+              if (payload.thinking) {
+                thinkingOutput.textContent = payload.thinking;
+                thinkingPanel.hidden = false;
+              } else {
+                thinkingPanel.hidden = true;
+                thinkingPanel.open = false;
+                thinkingOutput.textContent = "";
+              }
             } else if (eventName === "error") {
               responseOutput.textContent = `Error: ${payload.message}`;
             }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -21,7 +22,7 @@ from config import (
     redact_secrets,
     save_settings,
 )
-from llm_router import LLMRouterError, ProgressEvent, generate_response
+from llm_router import LLMRouterError, ProgressEvent, generate_response, split_thinking
 
 STATIC_DIR = BASE_DIR / "static"
 
@@ -92,17 +93,22 @@ async def generate(body: GenerateRequest) -> StreamingResponse:
 
     async def runner() -> None:
         try:
+            start_time = time.perf_counter()
             result = await generate_response(
                 prompt=prompt,
                 settings=settings,
                 keys_by_service=keys,
                 on_progress=on_progress,
             )
+            elapsed_seconds = time.perf_counter() - start_time
+            thinking, answer = split_thinking(result.text)
             await queue.put(
                 (
                     "result",
                     {
-                        "text": result.text,
+                        "text": answer,
+                        "thinking": thinking,
+                        "elapsed_seconds": elapsed_seconds,
                         "engine": result.engine,
                         "model": result.model,
                         "key_number": result.key_number,
